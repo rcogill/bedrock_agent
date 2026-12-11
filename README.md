@@ -77,6 +77,9 @@ bedrock-agent --config config/coding_agent.yaml
 
 # Run the research agent
 bedrock-agent --config config/research_agent.yaml
+
+# Run the coding agent with Amazon Ergo
+bedrock-agent --config config/coding_agent_ergo.yaml
 ```
 
 ### Interactive Commands
@@ -215,7 +218,7 @@ Based on my research, here are the key recent developments in quantum computing:
 
 1. **Error Correction Advances**: ...
 2. **New Qubit Technologies**: ...
-3. **Industry Milestones**: ...
+3. **Research Highlights**: ...
 
 Sources:
 - https://example.com/quantum-news
@@ -228,10 +231,26 @@ Goodbye!
 ## Prompt Caching
 
 Prompt caching can be optionally used to reduce costs for long-running tasks. Caching is supported in the agent configuration through the use of two parameters:
-- `cache_enabled` (default: `false`) - Enables prompt caching for the agent.
-- `cache_tokens` (default: 10000) - Interval for setting cache points. A new cache point is set as soon as `cache_tokens` new uncached tokens have been accumulated in the input. 
+- `cache_enabled` (default: `false`) - Enables explicit prompt caching for the agent.
+- `cache_tokens` (default: 10000) - Interval for moving message-level cache points.
 
-Prompt caching has only been tested for Anthropic models, and might produce unpredictable results if `cache_enabled: true` is set for an agent using a model from another family.
+The caching request format is selected automatically based on the model family:
+
+| Model family | Caching strategy | Meaning of `cache_tokens` |
+|--------------|------------------|---------------------------|
+| Anthropic Claude | Moves a checkpoint through the conversation messages | Number of new input tokens between checkpoint updates |
+| Amazon Ergo | Fixed checkpoints in the system prompt and tool definitions | Not used; Ergo does not support message-level checkpoints |
+| Other or unknown | No explicit cache controls are sent | Ignored |
+
+For Ergo, the checkpoints are installed on every request and do not move. Ergo requires a cumulative prefix of at least 1,024 tokens for a checkpoint to create a cache entry, supports up to four checkpoints, and has a 30-minute cache TTL. Even when a checkpoint is correctly formatted, inference succeeds without caching if the prefix is below the minimum.
+
+### Tests
+
+Run the offline caching tests with:
+
+```bash
+pytest
+```
 
 ## Creating Custom Agents
 

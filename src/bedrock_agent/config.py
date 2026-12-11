@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 class ModelConfig(BaseModel):
     """Model configuration."""
     model_id: str = "anthropic.claude-3-sonnet-20240229-v1:0"
-    temperature: float = 0.7
+    temperature: Optional[float] = None
     max_tokens: int = 4096
 
 

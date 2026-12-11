@@ -33,7 +33,7 @@ def _clean_html_to_text(html: str) -> str:
     html = re.sub(r'<(br|hr|p|div|h[1-6]|li|tr)[^>]*>', '\n', html, flags=re.IGNORECASE)
     
     # Remove all remaining HTML tags
-    html = re.sub(r'<[^>]+>', '', html)
+    #html = re.sub(r'<[^>]+>', '', html)
     
     # Decode common HTML entities
     html = html.replace('&nbsp;', ' ')

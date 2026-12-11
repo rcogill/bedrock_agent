@@ -40,3 +40,4 @@ tools:
   - create_directory
 
 cache_enabled: true
+cache_tokens: 30000

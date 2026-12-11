@@ -6,8 +6,16 @@ from typing import Callable, Optional
 import boto3
 from botocore.config import Config
 from langchain_aws import ChatBedrockConverse
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
+from .caching import (
+    CacheStrategy,
+    build_system_message,
+    cache_checkpoint,
+    resolve_cache_strategy,
+    total_input_tokens,
+    uses_message_checkpoints,
+)
 from .config import AgentConfig
 from .tools import TOOL_REGISTRY
 from .normalizer import normalize_tool_calls, serialize_tool_calls, normalize_response_content
@@ -20,6 +28,7 @@ class BedrockAgent:
         """Initialize the agent with the given configuration."""
         self.config = config
         self.conversation_history: list = []
+        self.cache_strategy = resolve_cache_strategy(config)
 
         # Set up AWS credentials if provided in config
         boto3_kwargs = {"region_name": config.aws.region}
@@ -32,13 +41,16 @@ class BedrockAgent:
         # Create Bedrock client
         self.bedrock_client = boto3.client("bedrock-runtime", config=boto_config, **boto3_kwargs)
 
+        kwargs = {
+            "client": self.bedrock_client,
+            "model_id": config.model.model_id,
+            "max_tokens": config.model.max_tokens,
+        }
+        if config.model.temperature is not None:
+            kwargs["temperature"] = config.model.temperature
+
         # Initialize the LLM
-        self.llm = ChatBedrockConverse(
-            client=self.bedrock_client,
-            model_id=config.model.model_id,
-            temperature=config.model.temperature,
-            max_tokens=config.model.max_tokens
-        )
+        self.llm = ChatBedrockConverse(**kwargs)
 
         # Set up tools
         self.tools = []
@@ -46,9 +58,14 @@ class BedrockAgent:
             if tool_name in TOOL_REGISTRY:
                 self.tools.append(TOOL_REGISTRY[tool_name])
 
-        # Bind tools to the LLM if any are configured
+        # Bind tools to the LLM if any are configured. Ergo accepts cache
+        # checkpoints after tool definitions, so append one to the bind list
+        # without adding it to the executable tool registry.
         if self.tools:
-            self.llm_with_tools = self.llm.bind_tools(self.tools)
+            tools_to_bind = list(self.tools)
+            if self.cache_strategy is CacheStrategy.SYSTEM_AND_TOOLS:
+                tools_to_bind.append(cache_checkpoint())
+            self.llm_with_tools = self.llm.bind_tools(tools_to_bind)
         else:
             self.llm_with_tools = self.llm
 
@@ -70,11 +87,17 @@ class BedrockAgent:
         except Exception as e:
             return f"Error executing tool '{tool_name}': {str(e)}"
 
+    def _build_messages(self) -> list:
+        """Build the request messages using the model's caching strategy."""
+        return [
+            build_system_message(self.config.system_prompt, self.cache_strategy)
+        ] + self.conversation_history
+
     def _add_cache_point(
         self, msg: ToolMessage | HumanMessage
     ) -> ToolMessage | HumanMessage:
         """
-        Add a cache point to a given message.
+        Add a cache point to a message for Claude-style message caching.
         """
         if isinstance(msg, ToolMessage):
             return ToolMessage(
@@ -87,14 +110,14 @@ class BedrockAgent:
                             else json.dumps(msg.content, default=str)
                         ),
                     },
-                    {"cachePoint": {"type": "default"}},
+                    cache_checkpoint(),
                 ],
                 tool_call_id=msg.tool_call_id,
             )
         return HumanMessage(
             content=[
                 {"type": "text", "text": msg.content},
-                {"cachePoint": {"type": "default"}},
+                cache_checkpoint(),
             ]
         )
 
@@ -107,26 +130,24 @@ class BedrockAgent:
 
         Args:
             user_input: The user's message
-            on_tool_call: Optional callback function that receives 
+            on_tool_call: Optional callback function that receives
                           (tool_name, tool_args, tool_result) for each tool invocation.
                           Useful for displaying tool usage to the user.
 
         Returns:
             The agent's final text response.
         """
-        # Add user message to history. Cache system prompt and first message if caching is enabled.
-        if self.config.cache_enabled:
+        # Claude-family models support message-level checkpoints. Ergo instead
+        # uses fixed system/tool checkpoints installed when the request is built.
+        if uses_message_checkpoints(self.cache_strategy):
             self.conversation_history.append(
                 self._add_cache_point(HumanMessage(content=user_input))
             )
         else:
             self.conversation_history.append(HumanMessage(content=user_input))
 
-        # Build messages with system prompt
-        messages = [SystemMessage(content=self.config.system_prompt)] + self.conversation_history
-
         # Get initial response
-        response = self.llm_with_tools.invoke(messages)
+        response = self.llm_with_tools.invoke(self._build_messages())
 
         # Handle tool calls in a loop
         while response.tool_calls:
@@ -147,20 +168,18 @@ class BedrockAgent:
                 )
                 self.conversation_history.append(tool_message)
 
-            # Apply caching if we have accumulated enough new input tokens
+            # Advance the message-level cache checkpoint after enough new
+            # input tokens. This applies only to Claude-style strategies.
             if (
-                self.config.cache_enabled
-                and response.usage_metadata["input_tokens"]
+                uses_message_checkpoints(self.cache_strategy)
+                and total_input_tokens(response.usage_metadata)
                 > self.config.cache_tokens
             ):
                 last_msg = self.conversation_history.pop()
                 self.conversation_history.append(self._add_cache_point(last_msg))
 
             # Get next response
-            messages = (
-                [SystemMessage(content=self.config.system_prompt)] + self.conversation_history
-            )
-            response = self.llm_with_tools.invoke(messages)
+            response = self.llm_with_tools.invoke(self._build_messages())
 
         # Make sure that AIMessage has a "text" component
         if (
